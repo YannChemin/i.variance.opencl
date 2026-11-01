@@ -1,0 +1,387 @@
+<h2>DESCRIPTION</h2>
+<p><em>i.variance.opencl</em> computes local (moving window) variance and related
+texture measures for an imagery group of any number of bands, or for a
+hyperspectral 3D raster such as the cubes produced by <em>i.hyper.import</em>.
+It follows the definitions published in the ERDAS Field Guide for
+variance, skewness, kurtosis and mean Euclidean distance, and adds a
+spherical (SAM) variance designed for cubes with many bands.</p>
+<p>Three of the four ERDAS texture measures are per band: variance, skewness
+and kurtosis each consume one band at a time. Only mean Euclidean distance
+is written for a multispectral image. The <strong>aggregate</strong> option says what to
+do with the per band results of a group with more than one band, and
+<strong>method=spherical</strong> and <strong>method=sam_mean</strong> are multivariate by
+construction.</p>
+<h3>Local measures</h3>
+<p><strong>method=variance</strong> is the ERDAS variance, the sample variance of the
+cells in the window:</p>
+<div class="code"><pre>variance = sum((x_ij - M)^2) / (n - 1),   M = sum(x_ij) / n
+</pre></div>
+<p>with <em>n</em> the number of non-null cells in the window. <strong>method=stddev</strong> is
+its square root. Note that the ERDAS IMAGINE <em>Variance</em> option in fact
+outputs the standard deviation, so <strong>method=stddev</strong> is what reproduces
+ERDAS output; <strong>method=variance</strong> is what the published formula states.</p>
+<p><strong>method=cv</strong> is the coefficient of variation, the local standard
+deviation over the local mean. It is the scene derived sigma the ERDAS
+Sigma and Lee speckle filters take as input. The Field Guide writes this
+quantity as VARIANCE/MEAN while calling it a standard deviation; this
+module uses the standard definition, sd/mean.</p>
+<p><strong>method=rvf</strong> is the relative variance factor, the local variance divided
+by the global variance of the same band over the computational region. It
+is dimensionless and comparable between bands and between scenes. Running
+it at a series of window sizes traces the local variance curve of Woodcock
+and Strahler (1987), whose peak indicates the dominant object size in the
+scene.</p>
+<p><strong>method=skewness</strong> and <strong>method=kurtosis</strong> are the 3rd and 4th order
+measures with the ERDAS normalisation:</p>
+<div class="code"><pre>skewness = sum((x_ij - M)^3) / ((n - 1) * V^1.5)
+kurtosis = sum((x_ij - M)^4) / ((n - 1) * V^2)
+</pre></div>
+<p>where <em>V</em> is the variance above. The kurtosis is therefore not the excess
+kurtosis, and a normal distribution gives roughly 3, not 0.</p>
+<p><strong>method=med</strong> is the ERDAS mean Euclidean distance, the only ERDAS
+measure that consumes every band at once:</p>
+<div class="code"><pre>med = sum_ij sqrt(sum_lambda (x_c,lambda - x_ij,lambda)^2) / (n - 1)
+</pre></div>
+<p>with <em>x_c</em> the centre cell of the window. With a single band it reduces to
+the mean absolute deviation from the centre cell, which is still a usable
+texture measure.</p>
+<p><strong>method=spherical</strong> is a variance in the spectral angle metric. Every
+spectrum is reduced to a unit vector <em>u = x / ||x||</em>; with <em>R</em> the length
+of the resultant <em>sum(u)</em> over the window,</p>
+<div class="code"><pre>S = 1 - R / n
+</pre></div>
+<p>which is exactly the mean of <em>(1 - cos theta)</em> over the window, <em>theta</em>
+being the SAM angle between a cell and the resultant direction. It is
+therefore the angular analogue of the ERDAS variance, with <em>1 - cos theta</em>
+in place of the squared deviation and the resultant direction in place of
+<em>M</em>. Because <em>R</em> needs only the per band sums of the unit vectors, the
+cost is O(bands) per cell and independent of the window size, against
+O(window^2 x bands) for <strong>med</strong> and <strong>sam_mean</strong>. Three properties make it
+the measure of choice for a cube with hundreds of bands:</p>
+<ul>
+<li>normalising removes the brightness factor, so it maps spectral shape
+  heterogeneity rather than the illumination and shading that dominate the
+  raw local variance of a low altitude or airborne cube;</li>
+<li>the dot products average per band noise down by roughly the square root
+  of the band count;</li>
+<li>it is bounded in [0, 1] and dimensionless.</li>
+</ul>
+<p>With <strong>units=degrees</strong> the output is the root mean square SAM angle
+<em>sqrt(2S)</em> in degrees, which is faithful up to about 20 degrees of
+dispersion.</p>
+<p><strong>method=sam_mean</strong> is the mean SAM angle between the window centre
+spectrum and its neighbours, the direct angular counterpart of <strong>med</strong>. It
+is the expensive, exact form; <strong>spherical</strong> is the one that scales.</p>
+<h3>Aggregation over bands</h3>
+<p><strong>aggregate=none</strong> writes one output map per band. <strong>aggregate=trace</strong>,
+the default for <strong>variance</strong>, <strong>stddev</strong> and <strong>rvf</strong>, writes one map
+whatever the band count: the trace of the local covariance matrix, that is
+the sum over bands of the per band local variance. It is the correct
+multivariate scalar for "how textured is this cell", it costs the same as
+the per band pass, and it is the recommended setting for hyperspectral
+data. For <strong>stddev</strong> the trace is reported as its square root, and for
+<strong>rvf</strong> as the trace of the local covariance divided by the trace of the
+global covariance.</p>
+<p><strong>aggregate=det</strong> is the generalized variance, the determinant of the local
+covariance matrix. It needs <em>p(p+1)/2</em> cross products per window and is
+limited to 16 bands; above about 8 bands the determinant usually underflows
+to zero, so reduce the bands first with <em>i.pca</em> or a subgroup. It always
+runs on the host.</p>
+<p><strong>aggregate=trace</strong> and <strong>aggregate=det</strong> are undefined for <strong>cv</strong>,
+<strong>skewness</strong> and <strong>kurtosis</strong>: a sum of coefficients of variation or of
+skewnesses is not a meaningful quantity, so the module refuses the
+combination instead of inventing one. The angular measures reject
+<strong>aggregate</strong> altogether, being already multivariate.</p>
+<h3>Several window sizes in one call</h3>
+<p><strong>size</strong> takes a list. The ERDAS Field Guide recommends a three layer
+variance image at 15, 31 and 61 cells displayed as RGB for geologic or
+vegetation discrimination (after Blom et al. 1982), which is one call:</p>
+<pre><code class="language-sh">i.variance.opencl group=scene output=var size=15,31,61
+</pre></div>
+<p>Every size is computed from the same pass over the data, so the three maps
+cost little more than one.</p>
+<p>The <strong>-t</strong> flag is that recipe as a shortcut: it sets <code>size=15,31,61</code> and,
+unless <strong>group_output</strong> gives another name, collects the three maps into an
+imagery group named after <strong>output</strong>. So the shortest useful invocation of
+this module, and the quickest way to see what it does on a new scene, is</p>
+<pre><code class="language-sh">i.variance.opencl group=scene output=tex -t
+</pre></div>
+<p>which writes <code>tex.15</code>, <code>tex.31</code>, <code>tex.61</code> and the group <code>tex</code>, ready for
+<em>r.composite</em>, <em>i.pca</em> or a classifier. <strong>-t</strong> and <strong>size</strong> are mutually
+exclusive.</p>
+<p><strong>group_output</strong> works on its own as well, with any number of sizes and
+with per band output, and is the operational form: it saves naming the
+maps again in the next step of a pipeline. The maps are added in the order
+they are created, which is the order of <strong>size</strong> for an aggregated run, and
+one pass per band with the sizes inside it for <code>aggregate=none</code>. An imagery
+group holds 2D raster maps, so asking for one alongside a 3D raster output
+is a fatal error rather than a silently empty group.</p>
+<p>Every output name, the group included, is checked before the statistics
+pass. On a large cube that pass is minutes of reading, and a name clash
+should not cost that.</p>
+<h3>Device adaptation</h3>
+<p>The module queries the OpenCL devices at start-up and derives a profile
+from the device type, unified memory, global memory, maximum allocation and
+compute unit count. <strong>profile=auto</strong> prefers a discrete GPU, then an
+integrated one, and never selects a CPU OpenCL device, because the host
+reference path beats GPU shaped kernels on a CPU runtime. The chosen device
+and the reason are printed with <strong>--verbose</strong>. A forced profile that cannot
+run is a fatal error, not a silent fallback.</p>
+<ul>
+<li><strong>cpu</strong> runs the host reference path: exact summed area tables in double
+  precision, OpenMP over the output rows. This is the reference every
+  kernel is validated against.</li>
+<li><strong>igpu</strong> maps buffers instead of copying them, but lets the driver place
+  them: host allocated buffers measured slower on Intel integrated
+  graphics.</li>
+<li><strong>dgpu</strong> copies, and keeps the tile resident across every window size.</li>
+<li><strong>egpu</strong> behaves like <strong>dgpu</strong> and maximises the tile so that the number
+  of transfers over the slow link is as small as possible. Overlapping
+  transfers with compute on a second queue is not implemented yet.</li>
+</ul>
+<p><strong>precision=fp16</strong> stores the band data as half for <strong>med</strong>, <strong>spherical</strong>
+and <strong>sam_mean</strong>, halving the traffic of the memory bound pass; arithmetic
+stays single precision through <code>vload_half</code>, and no <code>cl_khr_fp16</code> extension
+is needed. Half precision keeps about 5e-4 relative on each band value,
+which propagates to roughly 5e-4 absolute on the spherical variance and
+0.03 degrees on an angle. That is negligible for a cube with real spectral
+dispersion, but it is an absolute floor: on a nearly collinear set of
+spectra, where the spherical variance itself is of order 1e-3, it dominates.
+Compare against <strong>precision=fp32</strong> before trusting it on a given data set.
+It is refused for the moment measures, where the accumulators, not the
+input, set the precision.</p>
+<p>Setting <code>I_VARIANCE_OPENCL_PROFILE=1</code> prints per kernel call counts and
+times, and the achieved transfer bandwidth, timed with <code>clFinish</code> and the
+wall clock because event timestamps are wrong on some drivers.
+<code>I_VARIANCE_OPENCL_KERNELS=/path/to/kernels.cl</code> loads the kernels from a
+file instead of the copy compiled into the binary.</p>
+<h2>NOTES</h2>
+<h3>Numerical treatment</h3>
+<p>The moment measures standardise every band by its global mean and standard
+deviation, computed in one streaming pass before the window pass. This is
+not cosmetic: the raw <code>sum(x^2) - sum(x)^2/n</code> of DN sized values loses most
+of its significant digits to cancellation in single precision. The
+standardised form keeps every sum of order <em>n</em>, and the variance is scaled
+back to data units at the end. It also makes <strong>rvf</strong> fall out directly, and
+it is why a constant band is a fatal error rather than a zero map.</p>
+<p>Window sums are separable: a horizontal pass that sums <em>w</em> cells per output
+cell feeds a vertical pass that slides over the rows at O(1) per cell. The
+cost is therefore independent of the window height, which is what makes a
+61 x 61 window affordable. The host path uses exact summed area tables in
+double precision instead.</p>
+<h3>Comparison with r.neighbors</h3>
+<p><em>r.neighbors</em> <code>method=variance</code> divides the sum of squared deviations by
+<em>n</em>, the population variance, and rounds the result to the nearest integer.
+This module divides by <em>n - 1</em>, the sample variance, as the ERDAS formula
+states, so its output is larger by a factor <em>n / (n - 1)</em>: 9/8 for a 3 x 3
+window. Border cells differ further, because <em>r.neighbors</em> and this module
+handle the region edge differently.</p>
+<h3>Null cells and the region border</h3>
+<p>A null cell contributes nothing, not even to the count, so <em>n</em> is the
+number of valid cells in the window and the <code>n - 1</code> denominator follows it.
+Cells outside the computational region are treated exactly like null cells,
+so a window on the border simply sees fewer cells. <strong>min_valid</strong> sets the
+percentage of the window that must be valid, below which the output cell is
+null; the default is 50.</p>
+<p>The multivariate measures are stricter about what counts: a cell
+contributes only if <em>every</em> band is non-null there, because an angle or a
+distance computed over a different band subset is not comparable with its
+neighbours. A spectrum whose Euclidean norm falls below <strong>min_norm</strong> has no
+direction and is treated the same way.</p>
+<p>Whether a cell gets an output of its own when its <em>own</em> value is null
+depends on how the measure is defined, and the two cases differ:</p>
+<ul>
+<li><strong>variance</strong>, <strong>stddev</strong>, <strong>cv</strong>, <strong>rvf</strong>, <strong>skewness</strong>, <strong>kurtosis</strong> and
+  <strong>spherical</strong> are defined over the window, so they are computed from the
+  valid cells of the window even when the centre cell itself is null, which
+  is what <em>r.neighbors</em> does as well;</li>
+<li><strong>med</strong> and <strong>sam_mean</strong> are defined relative to the centre spectrum, so
+  a centre that is null or incomplete has no result and the output cell is
+  null.</li>
+</ul>
+<h3>Band scaling for the angular measures</h3>
+<p>The direction of a spectrum is still dominated by its high magnitude bands,
+so <strong>spherical</strong> and <strong>sam_mean</strong> are not automatically band equitable.
+For shape only texture, feed continuum removed input (<em>i.hyper.continuum</em>)
+or set <strong>normalize=band_stddev</strong>, which divides each band by its global
+standard deviation before the angle is formed.</p>
+<p>Radiance can be negative after atmospheric correction. The angle is still
+defined but can exceed 90 degrees and stops being easy to interpret; the
+module keeps such values rather than clamping them.</p>
+<h3>3D raster input</h3>
+<p>The cube is read in its own cell grid with bulk block reads, which bypass
+window resampling. A computational 3D region that does not match the map
+would therefore shift the result silently, so the module refuses to run and
+asks for <code>g.region raster_3d=&lt;input&gt;</code> instead. Depths are the bands: depth
+1 is the first band.</p>
+<p>With <strong>aggregate=none</strong> and a 3D input, the output is one 3D raster per
+window size with the same depths as the input. With any aggregation, or
+with an angular measure, the output is one 2D raster per window size.
+Window sizes apply within each band; spatio-spectral windows with a depth
+of their own are not implemented.</p>
+<h3>Output names</h3>
+<table>
+<thead>
+<tr>
+<th>input and settings</th>
+<th>output maps</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>one size, aggregated</td>
+<td><code>&lt;output&gt;</code></td>
+</tr>
+<tr>
+<td>several sizes, aggregated</td>
+<td><code>&lt;output&gt;.&lt;size&gt;</code></td>
+</tr>
+<tr>
+<td>one size, per band, group</td>
+<td><code>&lt;output&gt;.&lt;band&gt;</code></td>
+</tr>
+<tr>
+<td>several sizes, per band, group</td>
+<td><code>&lt;output&gt;.&lt;size&gt;.&lt;band&gt;</code></td>
+</tr>
+<tr>
+<td>per band, 3D input</td>
+<td>one 3D raster, as the aggregated rows</td>
+</tr>
+</tbody>
+</table>
+<p>Band numbers are 1 based and follow the order of the group or subgroup.
+Every output name is checked for a clash before any computation starts.</p>
+<h3>Memory and tiling</h3>
+<p>The region is processed in tiles with a halo of half the largest window.
+The moment measures stream one band at a time and get a full width tile;
+the angular measures and the generalized variance need the whole spectrum
+resident and get a smaller tile. <strong>memory</strong> bounds both the tile and the
+output row buffers. A tile that would exceed the device maximum allocation
+is a fatal error naming the figure, so that <strong>memory</strong> can be lowered.</p>
+<h3>Measured cost</h3>
+<p>Kernel time on 480000 cells (600 x 800) with 60 bands, Intel Iris Xe
+Graphics through the Intel compute runtime, on mains power. Kernel time
+only; the wall clock of a whole run at this size is a few seconds and is
+dominated by the GRASS raster reads, not by the compute.</p>
+<table>
+<thead>
+<tr>
+<th>method</th>
+<th>15 x 15</th>
+<th>31 x 31</th>
+<th>61 x 61</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>spherical</code></td>
+<td>0.052 s</td>
+<td>0.072 s</td>
+<td>0.147 s</td>
+</tr>
+<tr>
+<td><code>variance</code> with <code>aggregate=trace</code></td>
+<td></td>
+<td></td>
+<td>0.152 s</td>
+</tr>
+<tr>
+<td><code>sam_mean</code></td>
+<td>0.376 s</td>
+<td>1.962 s</td>
+<td>9.93 s</td>
+</tr>
+<tr>
+<td><code>med</code></td>
+<td></td>
+<td></td>
+<td>9.69 s</td>
+</tr>
+</tbody>
+</table>
+<p>The vertical sliding pass is flat at 0.017 to 0.019 s across all three
+window sizes, which is the O(1) in the window height; the horizontal pass
+grows linearly with the window width. The brute force angle loop grows with
+the window area, so at 61 x 61 the closed form spherical variance is about
+68 times faster than the same quantity measured cell by cell, and the gap
+widens with the window.</p>
+<p>Asking for three window sizes in one call costs little: 15, 31 and 61
+together took 3.60 s of wall clock against 3.17 s for 15 alone.</p>
+<p><strong>precision=fp16 is not currently a win at this scale.</strong> It halves the
+transferred bytes as intended, 71.1 MB against 134.2 MB, and the kernels
+get about 14 percent faster, but the host side conversion to half sits
+inside the upload and costs more than the transfer saves (0.088 s against
+0.038 s here). It is worth measuring on a slow link, where the halved
+payload matters, and not worth it on an integrated GPU. Measure before
+choosing it.</p>
+<h2>EXAMPLES</h2>
+<h3>ERDAS style three layer variance image</h3>
+<pre><code class="language-sh">g.region raster=band1 -p
+i.group group=scene input=band1,band2,band3
+i.variance.opencl group=scene output=tex size=15,31,61 method=stddev
+r.composite red=tex.15 green=tex.31 blue=tex.61 output=tex.rgb
+</pre></div>
+<h3>Total local variance of a hyperspectral cube</h3>
+<pre><code class="language-sh">g.region raster_3d=emit_cube -p3
+i.variance.opencl input=emit_cube output=tex size=9 method=variance
+</pre></div>
+<p>One output raster: the trace of the local covariance matrix over all
+bands, the default aggregation.</p>
+<h3>Spectral shape texture of the same cube</h3>
+<pre><code class="language-sh">i.variance.opencl input=emit_cube output=sam_tex size=9 \
+    method=spherical units=degrees precision=fp16
+</pre></div>
+<h3>Local variance curve for the dominant object size</h3>
+<pre><code class="language-sh">for s in 3 5 9 15 23 31 45 61 ; do
+    i.variance.opencl group=scene output=rvf method=rvf size=$s
+    echo -n &quot;$s &quot;
+    r.univar -g map=rvf | grep '^mean='
+done
+</pre></div>
+<p>The window size at which the mean relative variance factor peaks is the
+scale of the dominant objects in the scene.</p>
+<h3>Per band skewness and kurtosis</h3>
+<pre><code class="language-sh">i.variance.opencl group=scene output=skew size=7 method=skewness \
+    aggregate=none
+</pre></div>
+<h3>Global statistics only, in shell style</h3>
+<pre><code class="language-sh">i.variance.opencl group=scene output=dummy size=3 -g --q
+</pre></div>
+<h3>Validating the OpenCL path against the host reference</h3>
+<pre><code class="language-sh">i.variance.opencl group=scene output=gpu size=9 profile=auto
+i.variance.opencl group=scene output=cpu size=9 profile=cpu
+r.mapcalc &quot;diff = abs(gpu - cpu)&quot;
+r.univar map=diff
+</pre></div>
+<h2>REFERENCES</h2>
+<ul>
+<li>ERDAS Field Guide, Fifth Edition, Revised and Expanded. ERDAS Inc.,
+  Atlanta. Chapter 5, Enhancement: Texture, Radar Imagery Enhancement;
+  Appendix A, Math Topics: Statistics.</li>
+<li>Irons, J. R. and Petersen, G. W. (1981). Texture transforms of remote
+  sensing data. <em>Remote Sensing of Environment</em> 11, 359-370.</li>
+<li>Blom, R. G. et al. (1982). Multispectral and texture analysis.</li>
+<li>Haralick, R. M. (1979). Statistical and structural approaches to texture.
+  <em>Proceedings of the IEEE</em> 67(5), 786-804.</li>
+<li>Woodcock, C. E. and Strahler, A. H. (1987). The factor of scale in remote
+  sensing. <em>Remote Sensing of Environment</em> 21, 311-332.</li>
+<li>Mardia, K. V. and Jupp, P. E. (2000). <em>Directional Statistics</em>. Wiley.
+  Spherical variance and the mean resultant length.</li>
+<li>Fisher, N. I., Lewis, T. and Embleton, B. J. J. (1987). <em>Statistical
+  Analysis of Spherical Data</em>. Cambridge University Press.</li>
+<li>Kruse, F. A. et al. (1993). The Spectral Image Processing System (SIPS).
+  <em>Remote Sensing of Environment</em> 44, 145-163. Spectral angle mapper.</li>
+<li>Lee, J. S. (1981). Speckle analysis and smoothing of synthetic aperture
+  radar images. <em>Computer Graphics and Image Processing</em> 17, 24-32.</li>
+</ul>
+<h2>SEE ALSO</h2>
+<p><em><a href="i.hyper.continuum.html">i.hyper.continuum</a>,
+<a href="i.hyper.import.html">i.hyper.import</a>,
+<a href="i.pca.html">i.pca</a>,
+<a href="r.neighbors.html">r.neighbors</a>,
+<a href="r.texture.html">r.texture</a>,
+<a href="r.univar.html">r.univar</a>,
+<a href="r3.what.html">r3.what</a></em></p>
+<h2>AUTHORS</h2>
+<p>Yann Chemin</p>
