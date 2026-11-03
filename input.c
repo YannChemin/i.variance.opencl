@@ -17,14 +17,37 @@
 
 #include "local.h"
 
-/* Read nrows rows of one depth of the 3D raster into a float buffer, in the
- * map's own cell coordinates. Rast3d_get_block() works in native map
- * coordinates, which is why the module insists the 3D region matches the map.
- * Layout: buf[y * ncols + x]. */
-static void read3d_block(struct ivo_ctx *ctx, int c0, int r0, int z, int ncols,
-                         int nrows, float *buf)
+/* A window offset is accepted as a whole number of cells within this much of
+ * one cell; beyond it the window is off the map's grid and is refused. */
+#define IVO_GRID_EPS 1e-6
+
+/* Offset of a window edge from the map's, in cells. The edge has to fall on
+ * the map's cell grid: half a cell out would shift every value read. */
+static int grid_offset(double delta, double res, const char *edge,
+                       const char *name)
 {
-    Rast3d_get_block(ctx->in.map3d, c0, r0, z, ncols, nrows, 1, buf,
+    double cells = delta / res;
+    int whole = (int)floor(cells + 0.5);
+
+    if (fabs(cells - whole) > IVO_GRID_EPS)
+        G_fatal_error(_("The %s edge of the 3D region is %g cells from that of "
+                        "3D raster map <%s>, not a whole number. This module "
+                        "reads the cube in its own cell grid; align the region "
+                        "to the map, for example with: g.region raster_3d=%s "
+                        "followed by the window you want"),
+                      edge, cells, name, name);
+    return whole;
+}
+
+/* Read a block of the 3D raster into a float buffer. The coordinates are
+ * given in the computational window and are shifted into the map's own cell
+ * grid, which is what Rast3d_get_block() indexes. Layout, as the library
+ * writes it: buf[z * ncols * nrows + y * ncols + x]. */
+static void read3d_block(struct ivo_ctx *ctx, int c0, int r0, int z0,
+                         int ncols, int nrows, int ndepths, float *buf)
+{
+    Rast3d_get_block(ctx->in.map3d, c0 + ctx->in.off_c, r0 + ctx->in.off_r,
+                     z0 + ctx->in.off_z, ncols, nrows, ndepths, buf,
                      FCELL_TYPE);
 }
 
@@ -49,38 +72,77 @@ void ivo_input_open(struct ivo_ctx *ctx, const char *group,
                           input3d);
         Rast3d_get_window(&cur);
 
-        /* Bulk block reads bypass window resampling, so a region that does
-         * not match the map would silently shift the result. */
-        if (cur.rows != mapreg.rows || cur.cols != mapreg.cols ||
-            cur.depths != mapreg.depths ||
-            fabs(cur.north - mapreg.north) > 1e-9 ||
-            fabs(cur.west - mapreg.west) > 1e-9)
+        /* Bulk block reads bypass window resampling, so the window has to be
+         * the map's own grid restricted to a whole number of cells. Anything
+         * else would silently shift or resample the result, and is refused
+         * with the reason named rather than approximated. */
+        if (fabs(cur.ew_res - mapreg.ew_res) > IVO_GRID_EPS * mapreg.ew_res ||
+            fabs(cur.ns_res - mapreg.ns_res) > IVO_GRID_EPS * mapreg.ns_res ||
+            fabs(cur.tb_res - mapreg.tb_res) > IVO_GRID_EPS * mapreg.tb_res)
             G_fatal_error(
-                _("The current 3D region does not match 3D raster map <%s> "
-                  "(region %dx%dx%d, map %dx%dx%d). This module reads the cube "
-                  "in its own cell grid; run: g.region raster_3d=%s"),
-                input3d, cur.rows, cur.cols, cur.depths, mapreg.rows,
-                mapreg.cols, mapreg.depths, input3d);
+                _("The 3D region resolution (%g, %g, %g) differs from that of "
+                  "3D raster map <%s> (%g, %g, %g). This module reads the cube "
+                  "in its own cell grid and does not resample; set the region "
+                  "resolution to the map's, for example with: "
+                  "g.region raster_3d=%s"),
+                cur.ew_res, cur.ns_res, cur.tb_res, input3d, mapreg.ew_res,
+                mapreg.ns_res, mapreg.tb_res, input3d);
 
+        ctx->in.off_c = grid_offset(cur.west - mapreg.west, mapreg.ew_res,
+                                    "west", input3d);
+        ctx->in.off_r = grid_offset(mapreg.north - cur.north, mapreg.ns_res,
+                                    "north", input3d);
+        ctx->in.off_z = grid_offset(cur.bottom - mapreg.bottom, mapreg.tb_res,
+                                    "bottom", input3d);
+
+        if (ctx->in.off_c < 0 || ctx->in.off_r < 0 || ctx->in.off_z < 0 ||
+            ctx->in.off_c + cur.cols > mapreg.cols ||
+            ctx->in.off_r + cur.rows > mapreg.rows ||
+            ctx->in.off_z + cur.depths > mapreg.depths)
+            G_fatal_error(
+                _("The 3D region reaches outside 3D raster map <%s>: it starts "
+                  "at cell (%d, %d, %d) of the map and is %dx%dx%d, while the "
+                  "map is %dx%dx%d. Restrict the region to the map, for "
+                  "example with: g.region raster_3d=%s"),
+                input3d, ctx->in.off_r, ctx->in.off_c, ctx->in.off_z, cur.rows,
+                cur.cols, cur.depths, mapreg.rows, mapreg.cols, mapreg.depths,
+                input3d);
+
+        /* Opened on the map's own region, because that is the grid the block
+         * reads index; the window enters only through the offsets above. */
         ctx->in.map3d = Rast3d_open_cell_old(input3d, mapset, &mapreg,
                                              RASTER3D_TILE_SAME_AS_FILE,
                                              RASTER3D_USE_CACHE_DEFAULT);
         if (ctx->in.map3d == NULL)
             G_fatal_error(_("Unable to open 3D raster map <%s>"), input3d);
-        Rast3d_region_copy(&ctx->in.reg3d, &mapreg);
+        Rast3d_region_copy(&ctx->in.reg3d, &cur);
+        Rast3d_get_tile_dimensions_map(ctx->in.map3d, &ctx->in.tdx,
+                                       &ctx->in.tdy, &ctx->in.tdz);
 
-        ctx->in.rows = mapreg.rows;
-        ctx->in.cols = mapreg.cols;
-        ctx->in.nbands = mapreg.depths;
+        ctx->in.rows = cur.rows;
+        ctx->in.cols = cur.cols;
+        ctx->in.nbands = cur.depths;
+        if (ctx->in.off_r != 0 || ctx->in.off_c != 0 || ctx->in.off_z != 0 ||
+            cur.rows != mapreg.rows || cur.cols != mapreg.cols ||
+            cur.depths != mapreg.depths)
+            G_verbose_message(
+                _("Reading a %dx%dx%d window of <%s> at cell (%d, %d, %d) of "
+                  "the map"),
+                cur.rows, cur.cols, cur.depths, input3d, ctx->in.off_r,
+                ctx->in.off_c, ctx->in.off_z);
 
-        Rast3d_extract2d_region(&mapreg, &reg2d);
+        /* The output rasters are written on the 2D region, so it has to be
+         * the 3D window cell for cell; otherwise the rows handed to
+         * Rast_put_row would be the wrong length. */
+        Rast3d_extract2d_region(&cur, &reg2d);
         if (reg2d.rows != Rast_window_rows() ||
             reg2d.cols != Rast_window_cols())
-            G_fatal_error(_("The 2D region (%dx%d) does not match the 2D part "
-                            "of 3D raster map <%s> (%dx%d); run: "
-                            "g.region raster_3d=%s"),
-                          Rast_window_rows(), Rast_window_cols(), input3d,
-                          reg2d.rows, reg2d.cols, input3d);
+            G_fatal_error(_("The 2D region is %dx%d cells but the 3D region, "
+                            "which the cube is read on, is %dx%d; the output "
+                            "rasters are written on the 2D region, so set the "
+                            "two to the same resolution"),
+                          Rast_window_rows(), Rast_window_cols(), reg2d.rows,
+                          reg2d.cols);
 
         ctx->in.bandname = G_malloc(ctx->in.nbands * sizeof(char *));
         for (b = 0; b < ctx->in.nbands; b++)
@@ -138,27 +200,67 @@ void ivo_input_stats(struct ivo_ctx *ctx)
 
     G_message(_("Computing global per band statistics..."));
     if (ctx->in.is3d) {
-        float *buf = G_malloc((size_t)ctx->in.cols * sizeof(float));
+        /* One pass over the cube in tile aligned spatial blocks, every band
+         * of a block at once. A 3D raster is stored as compressed tiles
+         * spanning tdz depths, so a pass that took one band plane at a time
+         * would decompress each tile once per depth it holds: ten times over
+         * on a cube with tdz = 10. Reading the whole depth range of a block
+         * consumes each tile once, and the z axis inside a tile is already
+         * contiguous. Measured on the 7284 x 8471 x 408 C2RD cube: 0.167 us
+         * per voxel band plane by band plane against 0.036 us this way. */
+        int brows, bcols, r0, c0;
+        float *buf;
+        size_t nb = (size_t)ctx->in.nbands;
+        double budget = (double)ctx->memory_mb * 1024.0 * 1024.0 * 0.25;
+        int strips, strip;
 
-        for (b = 0; b < ctx->in.nbands; b++) {
-            for (row = 0; row < ctx->in.rows; row++) {
-                read3d_block(ctx, 0, row, b, ctx->in.cols, 1, buf);
-                for (col = 0; col < ctx->in.cols; col++) {
-                    double v = buf[col], d;
+        brows = ctx->in.tdy > 0 ? ctx->in.tdy : 1;
+        bcols = ctx->in.tdx > 0 ? ctx->in.tdx : 1;
+        /* Widen the block by whole tile columns while it fits the budget. */
+        while ((double)(bcols + ctx->in.tdx) * brows * nb * sizeof(float) <=
+                   budget &&
+               bcols < ctx->in.cols)
+            bcols += ctx->in.tdx;
+        if (bcols > ctx->in.cols)
+            bcols = ctx->in.cols;
+        buf = G_malloc((size_t)bcols * brows * nb * sizeof(float));
+        G_verbose_message(_("Statistics pass: %dx%d cells x %d bands per "
+                            "block, %.0f MB"),
+                          bcols, brows, ctx->in.nbands,
+                          (double)bcols * brows * nb * sizeof(float) /
+                              1048576.0);
 
-                    if (Rast3d_is_null_value_num(&buf[col], FCELL_TYPE))
-                        continue;
-                    n[b]++;
-                    d = v - mean[b];
-                    mean[b] += d / (double)n[b];
-                    m2[b] += d * (v - mean[b]);
-                    if (v < ctx->in.stats[b].min)
-                        ctx->in.stats[b].min = v;
-                    if (v > ctx->in.stats[b].max)
-                        ctx->in.stats[b].max = v;
+        strips = (ctx->in.rows + brows - 1) / brows;
+        strip = 0;
+        for (r0 = 0; r0 < ctx->in.rows; r0 += brows) {
+            int nr = r0 + brows > ctx->in.rows ? ctx->in.rows - r0 : brows;
+
+            for (c0 = 0; c0 < ctx->in.cols; c0 += bcols) {
+                int nc = c0 + bcols > ctx->in.cols ? ctx->in.cols - c0 : bcols;
+
+                read3d_block(ctx, c0, r0, 0, nc, nr, ctx->in.nbands, buf);
+                for (b = 0; b < ctx->in.nbands; b++) {
+                    const float *plane = buf + (size_t)b * nc * nr;
+
+                    for (row = 0; row < nr; row++)
+                        for (col = 0; col < nc; col++) {
+                            const float *cell = &plane[(size_t)row * nc + col];
+                            double v = *cell, d;
+
+                            if (Rast3d_is_null_value_num(cell, FCELL_TYPE))
+                                continue;
+                            n[b]++;
+                            d = v - mean[b];
+                            mean[b] += d / (double)n[b];
+                            m2[b] += d * (v - mean[b]);
+                            if (v < ctx->in.stats[b].min)
+                                ctx->in.stats[b].min = v;
+                            if (v > ctx->in.stats[b].max)
+                                ctx->in.stats[b].max = v;
+                        }
                 }
             }
-            G_percent(b + 1, ctx->in.nbands, 2);
+            G_percent(++strip, strips, 2);
         }
         G_free(buf);
     }
@@ -322,6 +424,73 @@ void ivo_tile_read(struct ivo_ctx *ctx, struct ivo_tile *t, int band_first,
 
     for (k = 0; k < nbands; k++) {
         float *plane = t->data + (size_t)k * t->hrows * t->hcols;
+
+        for (i = 0; i < t->hrows * t->hcols; i++)
+            plane[i] = nanv;
+    }
+    if (rows_in <= 0)
+        return;
+
+    /* The 3D path reads every band of a column chunk in one block, for the
+     * same reason as the statistics pass: a tile spans tdz depths, so reading
+     * one band at a time decompresses each tile once per depth it holds. The
+     * chunk is bounded so that the staging buffer stays a fraction of
+     * memory=, since t->data already holds half of it. */
+    if (ctx->in.is3d) {
+        int c_from = hc0 < 0 ? 0 : hc0;
+        int c_to = hc0 + t->hcols;
+        int cols_in, chunk, c;
+        double budget = (double)ctx->memory_mb * 1024.0 * 1024.0 * 0.125;
+
+        if (c_to > ctx->in.cols)
+            c_to = ctx->in.cols;
+        cols_in = c_to - c_from;
+        if (cols_in <= 0)
+            return;
+
+        chunk = (int)(budget / ((double)rows_in * nbands * sizeof(float)));
+        if (chunk < 1)
+            chunk = 1;
+        if (chunk > cols_in)
+            chunk = cols_in;
+        strip = G_malloc((size_t)rows_in * chunk * nbands * sizeof(float));
+
+        for (c = c_from; c < c_to; c += chunk) {
+            int nc = c + chunk > c_to ? c_to - c : chunk;
+
+            read3d_block(ctx, c, r_from, band_first, nc, rows_in, nbands,
+                         strip);
+            for (k = 0; k < nbands; k++) {
+                float *plane = t->data + (size_t)k * t->hrows * t->hcols;
+                const float *src = strip + (size_t)k * nc * rows_in;
+                double mu = 0.0, isd = 1.0;
+
+                if (ctx->standardise) {
+                    mu = ctx->in.stats[band_first + k].mean;
+                    isd = 1.0 / ctx->in.stats[band_first + k].sd;
+                }
+                else if (ctx->norm == IVO_NORM_BAND_SD) {
+                    isd = 1.0 / ctx->in.stats[band_first + k].sd;
+                }
+
+                for (i = 0; i < rows_in; i++) {
+                    float *dst = plane + (size_t)(r_from - hr0 + i) * t->hcols;
+                    const float *row_src = src + (size_t)i * nc;
+
+                    for (j = 0; j < nc; j++) {
+                        if (Rast3d_is_null_value_num(&row_src[j], FCELL_TYPE))
+                            continue;
+                        dst[c - hc0 + j] = (float)((row_src[j] - mu) * isd);
+                    }
+                }
+            }
+        }
+        G_free(strip);
+        return;
+    }
+
+    for (k = 0; k < nbands; k++) {
+        float *plane = t->data + (size_t)k * t->hrows * t->hcols;
         int b = band_first + k;
         double mu = 0.0, isd = 1.0;
 
@@ -333,36 +502,7 @@ void ivo_tile_read(struct ivo_ctx *ctx, struct ivo_tile *t, int band_first,
             isd = 1.0 / ctx->in.stats[b].sd;
         }
 
-        for (i = 0; i < t->hrows * t->hcols; i++)
-            plane[i] = nanv;
-        if (rows_in <= 0)
-            continue;
-
-        if (ctx->in.is3d) {
-            int c_from = hc0 < 0 ? 0 : hc0;
-            int c_to = hc0 + t->hcols;
-            int cols_in;
-
-            if (c_to > ctx->in.cols)
-                c_to = ctx->in.cols;
-            cols_in = c_to - c_from;
-            if (cols_in <= 0)
-                continue;
-            strip = G_malloc((size_t)rows_in * cols_in * sizeof(float));
-            read3d_block(ctx, c_from, r_from, b, cols_in, rows_in, strip);
-            for (i = 0; i < rows_in; i++) {
-                float *dst = plane + (size_t)(r_from - hr0 + i) * t->hcols;
-                const float *src = strip + (size_t)i * cols_in;
-
-                for (j = 0; j < cols_in; j++) {
-                    if (Rast3d_is_null_value_num(&src[j], FCELL_TYPE))
-                        continue;
-                    dst[c_from - hc0 + j] = (float)((src[j] - mu) * isd);
-                }
-            }
-            G_free(strip);
-        }
-        else {
+        {
             DCELL *buf = Rast_allocate_d_buf();
 
             for (i = 0; i < rows_in; i++) {

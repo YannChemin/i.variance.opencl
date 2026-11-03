@@ -57,6 +57,12 @@ struct ivo_input {
     /* 3D raster */
     RASTER3D_Map *map3d;
     RASTER3D_Region reg3d;
+    /* Origin of the computational window in the map's own cell grid, and the
+     * map's tile dimensions. Rast3d_get_block() indexes the map's grid, not
+     * the window, so every read adds these offsets. Row 0 is the north edge
+     * and depth 0 the bottom, which is the direction of each offset. */
+    int off_r, off_c, off_z;
+    int tdx, tdy, tdz;
     /* common */
     int nbands, rows, cols;
     char **bandname;

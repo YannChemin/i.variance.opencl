@@ -264,10 +264,24 @@ module keeps such values rather than clamping them.
 ### 3D raster input
 
 The cube is read in its own cell grid with bulk block reads, which bypass
-window resampling. A computational 3D region that does not match the map
-would therefore shift the result silently, so the module refuses to run and
-asks for `g.region raster_3d=<input>` instead. Depths are the bands: depth
-1 is the first band.
+window resampling. The computational 3D region may be any sub-box of the
+map, which is the usual way to work on a scene of a few gigavoxels, but it
+has to be that grid restricted to whole cells: the resolution must equal the
+map's in all three axes, every edge must fall on the map's cell boundaries,
+and the box must lie inside the map. Each of those is checked before
+anything is read and refused with the reason named, rather than resampled or
+approximated. The 2D region must also be the 3D region cell for cell, since
+the output rasters are written on it. Depths are the bands: depth 1 is the
+first band.
+
+Note that the global per band statistics of the moment measures are taken
+over the computational region, so **variance**, **stddev**, **cv**,
+**skewness** and **kurtosis** on a sub-box are standardised by that box's
+own mean and standard deviation. The standardisation cancels in the result
+to within single precision -- measured at 0.007 % mean and 0.2 % worst case
+relative difference against the same cells of a whole-map run -- but
+**rvf** is by definition relative to the region's global variance and will
+differ between a sub-box and the whole map.
 
 With **aggregate=none** and a 3D input, the output is one 3D raster per
 window size with the same depths as the input. With any aggregation, or
@@ -296,6 +310,32 @@ the angular measures and the generalized variance need the whole spectrum
 resident and get a smaller tile. **memory** bounds both the tile and the
 output row buffers. A tile that would exceed the device maximum allocation
 is a fatal error naming the figure, so that **memory** can be lowered.
+
+**memory** is worth raising on a large cube, because it sets how much of the
+halo is wasted. On the 7284 x 8471 x 408 cube below, `memory=300` leaves
+room for 8 output rows per tile against a halo of 22, so 2.8 cells are read
+for every cell computed; `memory=2000` gives 58 rows against 72, which is
+1.24. The tile itself is then 997 MB, well inside the 4 GiB maximum
+allocation this Iris Xe reports.
+
+### How a 3D raster is read
+
+A 3D raster is stored as compressed tiles spanning several depths at once
+(31 x 26 x 10 voxels on the cube below). The tile is therefore the unit of
+reading and of decompression, and the cost of a pass is the number of tiles
+it touches, not the number of voxels it uses. Both passes of this module --
+the global statistics and the window pass -- consequently read tile aligned
+spatial blocks over the **whole** depth range and consume each tile once,
+rather than taking one band plane at a time, which would decompress every
+tile once per depth it holds. Measured on that cube:
+
+| read pattern | per voxel | one pass over 25.2 G voxels |
+|---|---|---|
+| tile aligned block, all depths | 0.036 us | **0.25 h** |
+| one band plane at a time | 0.167 us | 1.2 h |
+
+The z axis inside a tile is already contiguous, which is also the layout
+every per pixel spectral measure wants, so the two concerns agree.
 
 ### Measured cost
 
