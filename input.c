@@ -43,8 +43,8 @@ static int grid_offset(double delta, double res, const char *edge,
  * given in the computational window and are shifted into the map's own cell
  * grid, which is what Rast3d_get_block() indexes. Layout, as the library
  * writes it: buf[z * ncols * nrows + y * ncols + x]. */
-static void read3d_block(struct ivo_ctx *ctx, int c0, int r0, int z0,
-                         int ncols, int nrows, int ndepths, float *buf)
+static void read3d_block(struct ivo_ctx *ctx, int c0, int r0, int z0, int ncols,
+                         int nrows, int ndepths, float *buf)
 {
     Rast3d_get_block(ctx->in.map3d, c0 + ctx->in.off_c, r0 + ctx->in.off_r,
                      z0 + ctx->in.off_z, ncols, nrows, ndepths, buf,
@@ -88,8 +88,8 @@ void ivo_input_open(struct ivo_ctx *ctx, const char *group,
                 cur.ew_res, cur.ns_res, cur.tb_res, input3d, mapreg.ew_res,
                 mapreg.ns_res, mapreg.tb_res, input3d);
 
-        ctx->in.off_c = grid_offset(cur.west - mapreg.west, mapreg.ew_res,
-                                    "west", input3d);
+        ctx->in.off_c =
+            grid_offset(cur.west - mapreg.west, mapreg.ew_res, "west", input3d);
         ctx->in.off_r = grid_offset(mapreg.north - cur.north, mapreg.ns_res,
                                     "north", input3d);
         ctx->in.off_z = grid_offset(cur.bottom - mapreg.bottom, mapreg.tb_res,

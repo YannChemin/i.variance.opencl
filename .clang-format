@@ -1,0 +1,29 @@
+# The GRASS GIS C style, which this addon follows: LLVM as the base, with a
+# 4 space indent and Stroustrup braces.
+#
+# These are the settings of grass/.clang-format and grass-addons/.clang-format,
+# flattened into one section. Those files split C from C++ with a
+# "Language: C" block, which clang-format only understands from version 20;
+# version 19 rejects the whole file and then formats with its built-in LLVM
+# default of a 2 space indent and attached braces, silently. Keeping the
+# settings in a single section that both versions accept avoids that trap.
+---
+BasedOnStyle: LLVM
+IndentWidth: 4
+AlignConsecutiveMacros:
+  Enabled: true
+  AcrossEmptyLines: true
+  AcrossComments: true
+  PadOperators: true
+AlignEscapedNewlines: Left
+AllowShortFunctionsOnASingleLine: InlineOnly
+BreakBeforeBraces: Stroustrup
+ForEachMacros:
+  - DGL_FOREACH_NODE
+  - DGL_FOREACH_EDGE
+  - BOOST_FOREACH
+IfMacros:
+  - SORT_DEBUG
+MacroBlockBegin: GNO_BEGIN
+MacroBlockEnd: GNO_END
+SortIncludes: Never
