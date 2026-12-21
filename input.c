@@ -206,7 +206,7 @@ void ivo_input_stats(struct ivo_ctx *ctx)
          * would decompress each tile once per depth it holds: ten times over
          * on a cube with tdz = 10. Reading the whole depth range of a block
          * consumes each tile once, and the z axis inside a tile is already
-         * contiguous. Measured on the 7284 x 8471 x 408 C2RD cube: 0.167 us
+         * contiguous. Measured on the 7284 x 8471 x 408 expeSiteAlpha cube: 0.167 us
          * per voxel band plane by band plane against 0.036 us this way. */
         int brows, bcols, r0, c0;
         float *buf;
